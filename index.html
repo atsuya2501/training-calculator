@@ -107,6 +107,18 @@ h2.sect{font-size:.8rem;color:var(--muted);font-weight:600;margin:18px 2px 8px;l
 }
 .chips button.sel{background:var(--accent);border-color:var(--accent);color:#fff}
 .chips button.selwarn{background:var(--warn);border-color:var(--warn);color:#fff}
+.dateinput{width:100%;background:var(--card2);border:1px solid var(--hairline);border-radius:12px;color:var(--ink);
+  font:inherit;font-size:1.05rem;font-weight:700;padding:12px 14px;font-variant-numeric:tabular-nums;outline:none}
+.setctl{display:flex;align-items:center;gap:8px;font-weight:600;color:var(--ink2)}
+.setctl button{width:34px;height:34px;border-radius:9px;border:1px solid var(--hairline);background:var(--card2);
+  color:var(--accent);font-size:1.2rem;font-weight:700;cursor:pointer}
+.setctl b{min-width:16px;text-align:center;color:var(--ink);font-size:1.05rem;font-variant-numeric:tabular-nums}
+.repsrow{display:flex;flex-wrap:wrap;gap:8px}
+.stepper.mini{flex:1 1 96px;max-width:130px}
+.stepper.mini button{width:40px;min-height:46px;font-size:1.25rem}
+.stepper.mini input{font-size:1.05rem}
+.sesrow.clickable{cursor:pointer}
+.sesrow .edit{background:none;border:none;color:var(--muted);font-size:1rem;padding:8px 4px;cursor:pointer;flex:none}
 .inlinewarn{color:var(--warn);font-size:.74rem;margin-top:6px;line-height:1.5}
 .checkline{display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--ink2);margin-bottom:14px}
 .checkline input{width:20px;height:20px;accent-color:var(--accent)}
@@ -208,8 +220,8 @@ const DL_PCT  = 0.70;    // ディロード
 
 function defaultState(){
   return {
-    v:1, cutMode:true, stage:1, compliant:0,
-    lifts:{ bench:{e1rm:100}, squat:{e1rm:157.5}, dead:{e1rm:154} },
+    v:2, cutMode:true, stage:1, compliant:0,
+    lifts:{ bench:{e1rm:100,e1rm0:100}, squat:{e1rm:157.5,e1rm0:157.5}, dead:{e1rm:154,e1rm0:154} },
     sessions:[]
   };
 }
@@ -217,15 +229,37 @@ let state = load();
 function load(){
   try{
     const raw = localStorage.getItem("big3state_v1");
-    if(raw){ const s = JSON.parse(raw); if(s && s.lifts) return s; }
+    if(raw){ const s = JSON.parse(raw); if(s && s.lifts){ migrate(s); return s; } }
   }catch(e){}
   return defaultState();
+}
+// 旧データの移行: e1rm0(基準値)が無ければ、その種目の最初のセッションの記録前e1RM(無ければ現在値)を採用
+function migrate(s){
+  if(typeof s.compliant!=="number") s.compliant = 0;
+  if(!Array.isArray(s.sessions)) s.sessions = [];
+  for(const l of LIFTS){
+    if(!s.lifts[l]) s.lifts[l] = {e1rm: defaultState().lifts[l].e1rm};
+    if(typeof s.lifts[l].e1rm0 !== "number"){
+      const first = s.sessions.find(x=>x.lift===l);
+      s.lifts[l].e1rm0 = first ? first.e1rmBefore : s.lifts[l].e1rm;
+    }
+  }
+  s.v = 2;
 }
 function save(){ localStorage.setItem("big3state_v1", JSON.stringify(state)); }
 
 function liftIdx(l){ return LIFTS.indexOf(l); }
 function isManaged(l){ return liftIdx(l) < state.stage; }        // 導入済み(進行を許可)
 function isFrontier(l){ return liftIdx(l) === state.stage - 1 && state.stage <= 3; }
+
+// バックオフのセット別レップ配列(旧データ {reps,sets} も透過的に扱う)
+function boSetReps(bo){
+  if(!bo) return [];
+  if(Array.isArray(bo.setReps)) return bo.setReps.slice();
+  return Array(bo.sets||1).fill(bo.reps||0);
+}
+function boSets(bo){ return boSetReps(bo).length; }
+function boVolume(bo){ return boSetReps(bo).reduce((a,b)=>a+(+b||0),0); }
 
 // ディロード判定: 直近2回トップRPE≥9、または3セッション前よりe1RMが2%以上低下
 function needsDeload(lift){
@@ -246,6 +280,54 @@ function needsDeload(lift){
   return false;
 }
 
+// 1セッション分の更新(ライブ保存と再計算の両方で共用)。ctx を破壊的に進める。
+function stepUpdate(ctx, lift, type, top, bo){
+  const old = ctx.e1rm[lift];
+  const managed = liftIdx(lift) < ctx.stage;
+  const frontier = liftIdx(lift) === ctx.stage-1 && ctx.stage <= 3;
+  const flags = [];
+  if(top && top.rpe > 8) flags.push("トップセットRPE " + top.rpe + "(基準は8以下)");
+  if(bo){
+    if(bo.w > old*BO_MAX + 0.01) flags.push("バックオフ " + fmt(bo.w) + "kg は80%1RM(" + fmt(floor25(old*BO_MAX)) + "kg)超過");
+    if(bo.rpe > 8) flags.push("バックオフRPE " + bo.rpe + "(基準は7–8)");
+  }
+  const reps = boSetReps(bo);
+  let obs = null;
+  if(top) obs = e1rmFrom(top.w, top.reps, top.rpe);
+  else if(bo && bo.rpe && reps.length) obs = e1rmFrom(bo.w, reps[reps.length-1], bo.rpe);
+  let newE = old;
+  if(obs !== null && type !== "deload"){
+    const capUp = managed ? old*(ctx.cutMode ? 0.010 : 0.020) : 0;
+    const capDown = old*0.025;
+    newE = old + clamp(0.4*(obs-old), -capDown, capUp);
+    newE = Math.round(newE*10)/10;
+  }
+  ctx.e1rm[lift] = newE;
+  let advanced = null;
+  if(frontier && type==="normal" && flags.length===0){
+    ctx.compliant++;
+    if(ctx.compliant>=4){
+      ctx.stage++; ctx.compliant=0;
+      advanced = ctx.stage<=3 ? LIFT_JA[LIFTS[ctx.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました";
+    }
+  }
+  return { e1rmBefore: old, e1rmObs: obs===null?null:Math.round(obs*10)/10, e1rmAfter: newE, flags, advanced };
+}
+
+// 全セッションを日付順に再生し、e1RM・段階・各セッションの記録値を再構築(削除/編集/日付変更後の整合を保証)
+function recompute(){
+  state.sessions.sort((a,b)=> (new Date(a.date)-new Date(b.date)) || (a.id-b.id));
+  const ctx = { e1rm:{}, stage:1, compliant:0, cutMode: state.cutMode };
+  for(const l of LIFTS) ctx.e1rm[l] = state.lifts[l].e1rm0;
+  for(const s of state.sessions){
+    const r = stepUpdate(ctx, s.lift, s.type, s.top, s.backoff);
+    s.e1rmBefore = r.e1rmBefore; s.e1rmObs = r.e1rmObs; s.e1rmAfter = r.e1rmAfter; s.flags = r.flags;
+  }
+  for(const l of LIFTS) state.lifts[l].e1rm = ctx.e1rm[l];
+  state.stage = ctx.stage;
+  state.compliant = ctx.compliant;
+}
+
 function prescribe(lift){
   const e = state.lifts[lift].e1rm;
   if(needsDeload(lift)){
@@ -259,43 +341,22 @@ function prescribe(lift){
     backoff:{ w:floor25(e*BO_PCT), reps:6, sets, rpeLabel:"7–8" } };
 }
 
-// 保存時: e1RM更新(平滑化+キャップ = 盛り防止の中核)
-function applySession(lift, type, top, backoff){
-  const L = state.lifts[lift];
-  const old = L.e1rm;
-  const flags = [];
-  if(top && top.rpe > 8) flags.push("トップセットRPE " + top.rpe + "(基準は8以下)");
-  if(backoff){
-    if(backoff.w > old*BO_MAX + 0.01) flags.push("バックオフ " + fmt(backoff.w) + "kg は80%1RM(" + fmt(floor25(old*BO_MAX)) + "kg)超過");
-    if(backoff.rpe > 8) flags.push("バックオフRPE " + backoff.rpe + "(基準は7–8)");
+// 保存時: セッションを追加/更新 → 全再計算(盛り防止の中核は stepUpdate 内)
+function applySession(lift, type, top, backoff, dateISO, editId){
+  const stageBefore = state.stage;
+  let ses;
+  if(editId != null){
+    ses = state.sessions.find(s=>s.id===editId);
+    Object.assign(ses, { lift, type, top: top||null, backoff: backoff||null, date: dateISO });
+  } else {
+    ses = { id: Date.now(), date: dateISO, lift, type, top: top||null, backoff: backoff||null };
+    state.sessions.push(ses);
   }
-  let obs = null;
-  if(top) obs = e1rmFrom(top.w, top.reps, top.rpe);
-  else if(backoff && backoff.rpe) obs = e1rmFrom(backoff.w, backoff.reps, backoff.rpe);
-  let newE = old;
-  if(obs !== null && type !== "deload"){
-    const capUp = isManaged(lift) ? old*(state.cutMode ? 0.010 : 0.020) : 0;
-    const capDown = old*0.025;
-    newE = old + clamp(0.4*(obs-old), -capDown, capUp);
-    newE = Math.round(newE*10)/10;
-  }
-  L.e1rm = newE;
-  const ses = {
-    id: Date.now(), date: new Date().toISOString(), lift, type,
-    top: top || null, backoff: backoff || null,
-    e1rmBefore: old, e1rmObs: obs===null?null:Math.round(obs*10)/10, e1rmAfter: newE, flags
-  };
-  state.sessions.push(ses);
-  // 段階進行: 最前線種目で基準内セッション4回 → 次段階へ(自動)
-  let advanced = null;
-  if(isFrontier(lift) && type==="normal" && flags.length===0){
-    state.compliant++;
-    if(state.compliant>=4){
-      state.stage++; state.compliant=0;
-      advanced = state.stage<=3 ? LIFT_JA[LIFTS[state.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました";
-    }
-  }
+  recompute();
   save();
+  const advanced = state.stage>stageBefore
+    ? (state.stage<=3 ? LIFT_JA[LIFTS[state.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました")
+    : null;
   return {ses, advanced};
 }
 
@@ -376,15 +437,32 @@ function renderToday(){
 
 /* ---- 入力シート ---- */
 let sheetData = null;
-function openSheet(lift){
-  const p = prescribe(lift);
-  sheetData = {
-    lift, type: p.type,
-    hasTop: !!p.top,
-    top: p.top ? {w:p.top.w, reps:p.top.reps, rpe:8} : {w:0,reps:3,rpe:8},
-    backoff: {w:p.backoff.w, reps:p.backoff.reps, sets:p.backoff.sets, rpe: p.type==="deload"?6:8},
-    e: p.e
-  };
+function pad2(n){ return (n<10?"0":"")+n; }
+function toDateInput(iso){ const d=new Date(iso); return d.getFullYear()+"-"+pad2(d.getMonth()+1)+"-"+pad2(d.getDate()); }
+function fromDateInput(str){ const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(str||""); return m ? new Date(+m[1],+m[2]-1,+m[3],12,0,0).toISOString() : new Date().toISOString(); }
+
+function openSheet(lift, edit){
+  if(edit){
+    const bo = edit.backoff;
+    const hasTop = edit.type!=="deload";
+    sheetData = {
+      lift, type: edit.type, editId: edit.id, date: toDateInput(edit.date),
+      hasTop, topDone: !!edit.top,
+      top: edit.top ? {w:edit.top.w, reps:edit.top.reps, rpe:edit.top.rpe}
+                    : {w:floor25(state.lifts[lift].e1rm*TOP_PCT), reps:3, rpe:8},
+      backoff: bo ? {w:bo.w, setReps:boSetReps(bo), rpe:bo.rpe} : {w:0, setReps:[6,6,6], rpe:8},
+      e: state.lifts[lift].e1rm
+    };
+  } else {
+    const p = prescribe(lift);
+    sheetData = {
+      lift, type: p.type, editId: null, date: toDateInput(new Date().toISOString()),
+      hasTop: !!p.top, topDone: !!p.top,
+      top: p.top ? {w:p.top.w, reps:p.top.reps, rpe:8} : {w:0,reps:3,rpe:8},
+      backoff: {w:p.backoff.w, setReps:Array(p.backoff.sets).fill(p.backoff.reps), rpe: p.type==="deload"?6:8},
+      e: p.e
+    };
+  }
   buildSheet();
   $backdrop.classList.add("show");
   $sheet.classList.add("show");
@@ -408,26 +486,58 @@ function chipsHTML(id, sel){
   ).join("") + '</div>';
 }
 
+function repStepperHTML(idx, val){
+  return '<div class="stepper mini" data-rep="' + idx + '">' +
+    '<button type="button" class="minus">−</button>' +
+    '<div class="mid"><input type="number" inputmode="numeric" value="' + val + '"><span class="unit">' + (idx+1) + 'セット目</span></div>' +
+    '<button type="button" class="plus">+</button></div>';
+}
+function renderBoSets(){
+  const wrap = document.getElementById("bosets");
+  if(!wrap) return;
+  wrap.innerHTML = sheetData.backoff.setReps.map((r,i)=>repStepperHTML(i,r)).join("");
+  wrap.querySelectorAll(".stepper").forEach(sp=>{
+    const idx = +sp.dataset.rep, input = sp.querySelector("input");
+    const set = v=>{ v=Math.max(0,Math.round(v)); input.value=v; sheetData.backoff.setReps[idx]=v; liveCheck(); };
+    sp.querySelector(".minus").addEventListener("click", ()=>set((+input.value||0)-1));
+    sp.querySelector(".plus").addEventListener("click", ()=>set((+input.value||0)+1));
+    input.addEventListener("input", ()=>{ sheetData.backoff.setReps[idx]=Math.max(0,Math.round(+input.value||0)); liveCheck(); });
+  });
+}
+function setCount(n){
+  n = clamp(Math.round(n), 1, 12);
+  const arr = sheetData.backoff.setReps;
+  const def = arr.length ? arr[arr.length-1] : 6;
+  while(arr.length < n) arr.push(def);
+  arr.length = n;
+  document.getElementById("setcount").textContent = n;
+  renderBoSets(); liveCheck();
+}
 function buildSheet(){
   const d = sheetData;
   let html = '<div class="sheethead"><span class="dot" style="background:' + LIFT_COLOR[d.lift] + '"></span>' +
-    '<span class="liftname">' + LIFT_JA[d.lift] + ' を記録</span>' +
+    '<span class="liftname">' + LIFT_JA[d.lift] + (d.editId!=null ? ' を編集' : ' を記録') + '</span>' +
     '<button class="close" id="shclose">✕</button></div>';
   if(d.type==="deload"){
-    html += '<div class="warnbanner">今日はディロード処方です(疲労指標により自動判定)。軽く動いて回復に充ててください。</div>';
+    html += '<div class="warnbanner">ディロード処方です(疲労指標により自動判定)。軽く動いて回復に充ててください。</div>';
   }
+  html += '<div class="fgroup"><div class="lab"><span>記録日</span></div>' +
+    '<input type="date" class="dateinput" id="sh-date" value="' + d.date + '"></div>';
   if(d.hasTop){
-    html += '<label class="checkline"><input type="checkbox" id="topskip"><span>トップセットは実施しなかった</span></label>';
-    html += '<div id="topsec"><div class="fgroup"><div class="lab"><span>トップセット 重量</span><span class="pct" id="toppct"></span></div>' +
+    html += '<label class="checkline"><input type="checkbox" id="topskip"' + (d.topDone?'':' checked') + '><span>トップセットは実施しなかった</span></label>';
+    html += '<div id="topsec"' + (d.topDone?'':' style="display:none"') + '><div class="fgroup"><div class="lab"><span>トップセット 重量</span><span class="pct" id="toppct"></span></div>' +
       '<div class="steprow">' + stepperHTML("top-w", d.top.w, 2.5, "kg") + stepperHTML("top-reps", d.top.reps, 1, "レップ") + '</div></div>' +
       '<div class="fgroup"><div class="lab"><span>トップセット RPE</span></div>' + chipsHTML("top-rpe", d.top.rpe) +
       '<div class="inlinewarn" id="topwarn"></div></div></div>';
   }
   html += '<div class="fgroup"><div class="lab"><span>バックオフ 重量</span><span class="pct" id="bopct"></span></div>' +
-    '<div class="steprow">' + stepperHTML("bo-w", d.backoff.w, 2.5, "kg") + stepperHTML("bo-reps", d.backoff.reps, 1, "レップ") + stepperHTML("bo-sets", d.backoff.sets, 1, "セット") + '</div></div>' +
+    '<div class="steprow">' + stepperHTML("bo-w", d.backoff.w, 2.5, "kg") + '</div></div>' +
+    '<div class="fgroup"><div class="lab"><span>バックオフ セット×レップ</span>' +
+      '<span class="setctl"><button type="button" id="setminus">−</button><b id="setcount">' + d.backoff.setReps.length + '</b>セット<button type="button" id="setplus">+</button></span></div>' +
+    '<div class="repsrow" id="bosets"></div></div>' +
     '<div class="fgroup"><div class="lab"><span>バックオフ 最終セットRPE</span></div>' + chipsHTML("bo-rpe", d.backoff.rpe) +
     '<div class="inlinewarn" id="bowarn"></div></div>' +
-    '<button class="bigbtn" id="shsave">保存する</button>';
+    '<button class="bigbtn" id="shsave">' + (d.editId!=null ? '更新する' : '保存する') + '</button>';
   $sheet.innerHTML = html;
 
   document.getElementById("shclose").addEventListener("click", closeSheet);
@@ -435,7 +545,8 @@ function buildSheet(){
   if(topskip) topskip.addEventListener("change", ()=>{
     document.getElementById("topsec").style.display = topskip.checked ? "none" : "";
   });
-  $sheet.querySelectorAll(".stepper").forEach(sp=>{
+  // 汎用ステッパー(この時点で #bosets は空なのでトップ/バックオフ重量のみが対象)
+  $sheet.querySelectorAll(".steprow .stepper").forEach(sp=>{
     const input = sp.querySelector("input");
     const step = parseFloat(sp.dataset.step);
     const id = sp.dataset.id;
@@ -448,6 +559,8 @@ function buildSheet(){
     sp.querySelector(".plus").addEventListener("click", ()=>apply((parseFloat(input.value)||0)+step));
     input.addEventListener("input", ()=>{ setVal(id, parseFloat(input.value)||0); liveCheck(); });
   });
+  document.getElementById("setminus").addEventListener("click", ()=>setCount(sheetData.backoff.setReps.length-1));
+  document.getElementById("setplus").addEventListener("click", ()=>setCount(sheetData.backoff.setReps.length+1));
   $sheet.querySelectorAll(".chips").forEach(ch=>{
     ch.querySelectorAll("button").forEach(b=>{
       b.addEventListener("click", ()=>{
@@ -461,6 +574,7 @@ function buildSheet(){
     });
   });
   document.getElementById("shsave").addEventListener("click", saveSheet);
+  renderBoSets();
   liveCheck();
 }
 function setVal(id, v){
@@ -469,8 +583,6 @@ function setVal(id, v){
   else if(id==="top-reps") d.top.reps = v;
   else if(id==="top-rpe") d.top.rpe = v;
   else if(id==="bo-w") d.backoff.w = v;
-  else if(id==="bo-reps") d.backoff.reps = v;
-  else if(id==="bo-sets") d.backoff.sets = v;
   else if(id==="bo-rpe") d.backoff.rpe = v;
 }
 function liveCheck(){
@@ -498,12 +610,15 @@ function liveCheck(){
 function saveSheet(){
   const d = sheetData;
   const topskip = document.getElementById("topskip");
-  const top = (d.hasTop && !(topskip && topskip.checked)) ? {...d.top} : null;
+  const top = (d.hasTop && !(topskip && topskip.checked)) ? {w:d.top.w, reps:d.top.reps, rpe:d.top.rpe} : null;
   if(top && (top.w<=0 || top.reps<1)){ toast("トップセットの値を確認してください"); return; }
-  if(d.backoff.w<=0 || d.backoff.reps<1 || d.backoff.sets<1){ toast("バックオフの値を確認してください"); return; }
-  const {ses, advanced} = applySession(d.lift, d.type, top, {...d.backoff});
+  const reps = d.backoff.setReps.map(r=>Math.round(+r||0)).filter(r=>r>0);
+  if(d.backoff.w<=0 || !reps.length){ toast("バックオフの値を確認してください"); return; }
+  const dateISO = fromDateInput(document.getElementById("sh-date").value);
+  const bo = {w:d.backoff.w, setReps:reps, rpe:d.backoff.rpe};
+  const {ses, advanced} = applySession(d.lift, d.type, top, bo, dateISO, d.editId);
   closeSheet();
-  let msg = "保存しました。" + LIFT_SHORT[d.lift] + " e1RM: " + fmt(ses.e1rmBefore) + " → <b>" + fmt(ses.e1rmAfter) + "kg</b>";
+  let msg = (d.editId!=null ? "更新しました。" : "保存しました。") + LIFT_SHORT[d.lift] + " e1RM: " + fmt(ses.e1rmBefore) + " → <b>" + fmt(ses.e1rmAfter) + "kg</b>";
   if(ses.flags.length) msg += '<br><span style="color:var(--warn)">⚠ 基準超過を記録: ' + esc(ses.flags[0]) + '</span>';
   if(advanced) msg += '<br><span style="color:var(--good)">🎉 ' + esc(advanced) + '</span>';
   toast(msg, 4200);
@@ -547,13 +662,14 @@ function renderHistory(){
       const dts = (dt.getMonth()+1) + "/" + dt.getDate();
       let l2 = "";
       if(s.top) l2 += "T " + fmt(s.top.w) + "×" + s.top.reps + "@" + s.top.rpe + "  ";
-      if(s.backoff) l2 += "B " + fmt(s.backoff.w) + "×" + s.backoff.reps + "×" + s.backoff.sets + "@" + s.backoff.rpe;
+      if(s.backoff){ const rr = boSetReps(s.backoff); l2 += "B " + fmt(s.backoff.w) + "×(" + rr.join("+") + ")@" + s.backoff.rpe; }
       l2 += "  → e1RM " + fmt(s.e1rmAfter);
       return '<div class="sesrow"><span class="dt">' + dts + '</span>' +
         '<div class="body"><div class="l1"><span class="dot" style="width:8px;height:8px;background:' + LIFT_COLOR[s.lift] + '"></span>' +
         LIFT_SHORT[s.lift] + (s.type==="deload"?' <span class="badge deload">ディロード</span>':"") + '</div>' +
         '<div class="l2">' + l2 + '</div>' +
         (s.flags.length ? '<div class="flag">⚠ ' + esc(s.flags.join(" / ")) + '</div>' : "") + '</div>' +
+        '<button class="edit" data-edit="' + s.id + '">✎</button>' +
         '<button class="del" data-id="' + s.id + '">✕</button></div>';
     }).join("");
   }
@@ -561,17 +677,19 @@ function renderHistory(){
   $view.innerHTML = html;
   $view.querySelectorAll(".del").forEach(b=>{
     b.addEventListener("click", ()=>{
-      if(!confirm("この記録を削除しますか?(e1RMは記録前の値に戻ります)")) return;
+      if(!confirm("この記録を削除しますか?(以降のe1RM・段階は自動で再計算されます)")) return;
       const id = Number(b.dataset.id);
       const i = state.sessions.findIndex(s=>s.id===id);
       if(i>=0){
-        const s = state.sessions[i];
-        // この種目のこれ以降の記録がなければe1RMを巻き戻す
-        const later = state.sessions.slice(i+1).some(x=>x.lift===s.lift);
-        if(!later) state.lifts[s.lift].e1rm = s.e1rmBefore;
         state.sessions.splice(i,1);
-        save(); render();
+        recompute(); save(); render();
       }
+    });
+  });
+  $view.querySelectorAll(".edit").forEach(b=>{
+    b.addEventListener("click", ()=>{
+      const s = state.sessions.find(x=>x.id===Number(b.dataset.edit));
+      if(s) openSheet(s.lift, s);
     });
   });
   attachChartEvents();
@@ -655,13 +773,16 @@ function renderSettings(){
     '<label class="switch"><input type="checkbox" id="cutmode" ' + (state.cutMode?"checked":"") + '><span class="sl"></span></label></div>';
   html += '</div>';
 
-  html += '<h2 class="sect">推定1RM(手動調整)</h2><div class="card">';
+  html += '<h2 class="sect">基準1RM(初期値)</h2><div class="card">';
   for(const l of LIFTS){
-    html += '<div class="setrow"><div class="t" style="display:flex;align-items:center;gap:7px">' +
+    const n = state.sessions.filter(s=>s.lift===l).length;
+    const sub = n ? '現在 ' + fmt(state.lifts[l].e1rm) + 'kg(' + n + '件反映)' : '記録なし(この値が現在値)';
+    html += '<div class="setrow"><div><div class="t" style="display:flex;align-items:center;gap:7px">' +
       '<span class="dot" style="background:' + LIFT_COLOR[l] + '"></span>' + LIFT_JA[l] + '</div>' +
-      '<input class="numedit" type="number" inputmode="decimal" step="0.5" data-lift="' + l + '" value="' + state.lifts[l].e1rm + '"></div>';
+      '<div class="sub">' + sub + '</div></div>' +
+      '<input class="numedit" type="number" inputmode="decimal" step="0.5" data-lift="' + l + '" value="' + state.lifts[l].e1rm0 + '"></div>';
   }
-  html += '</div>';
+  html += '<p class="note">ここは計算の<b>起点(初期値)</b>。記録がある種目の現在値はセッション再生で求まるため、初期値を変えると全履歴が再計算されます。</p></div>';
 
   html += '<h2 class="sect">段階</h2><div class="card"><div class="t" style="font-size:.9rem">' + stageText().replace(/<[^>]*>/g,"") + '</div>' +
     '<p class="note">導入はベンチ→スクワット→デッドリフトの順。現段階の種目で<b>基準内セッション(RPE・%帯とも規定内)を4回</b>記録すると自動で次へ進みます。未導入種目は維持処方(e1RM上昇なし)。手動で進める操作は意図的に用意していません。</p></div>';
@@ -672,10 +793,16 @@ function renderSettings(){
     '・e1RM更新: 観測値との差の40%だけ反映し、上昇は+1%/回(減量時)にキャップ。<b>調子が良い日でも次回処方はほぼ動かない</b>=気分による刺激量増を構造的に排除。<br>' +
     '・ディロード: トップRPE≥9が2回連続、または3セッションでe1RM2%低下 → 70%×5×2に自動置換。</p></div>';
 
-  html += '<h2 class="sect">データ</h2><div class="card">' +
-    '<button class="bigbtn ghost" id="exportbtn">JSONを書き出す</button>' +
+  html += '<h2 class="sect">データ(バックアップ/復元)</h2><div class="card">' +
+    '<button class="bigbtn ghost" id="sharebtn">ファイルで書き出す(共有・保存)</button>' +
+    '<button class="bigbtn ghost" id="exportbtn" style="margin-top:10px">クリップボードにコピー</button>' +
     '<div id="exportarea"></div>' +
-    '<button class="bigbtn ghost" id="wipebtn" style="margin-top:10px;color:var(--warn)">全データを削除</button></div>';
+    '<label class="bigbtn ghost" for="importfile" style="margin-top:10px;display:block;text-align:center;line-height:54px;padding:0">ファイルから読み込む</label>' +
+    '<input id="importfile" type="file" accept="application/json,.json" style="display:none">' +
+    '<button class="bigbtn ghost" id="importpastebtn" style="margin-top:10px">貼り付けて読み込む</button>' +
+    '<div id="importarea"></div>' +
+    '<button class="bigbtn ghost" id="wipebtn" style="margin-top:10px;color:var(--warn)">全データを削除</button>' +
+    '<p class="note">保存先はこの端末のブラウザ内(localStorage)。ブラウザのデータ削除や機種変で消えるので、<b>定期的にファイルで書き出して保管</b>してください。復元は上の読み込みから。</p></div>';
 
   $view.innerHTML = html;
 
@@ -686,14 +813,40 @@ function renderSettings(){
   $view.querySelectorAll(".numedit").forEach(inp=>{
     inp.addEventListener("change", ()=>{
       const v = parseFloat(inp.value);
-      if(v>0 && v<500){ state.lifts[inp.dataset.lift].e1rm = v; save(); toast(LIFT_SHORT[inp.dataset.lift] + " e1RMを " + fmt(v) + "kg に設定"); }
+      if(v>0 && v<500){ state.lifts[inp.dataset.lift].e1rm0 = v; recompute(); save(); render(); toast(LIFT_SHORT[inp.dataset.lift] + " 基準を " + fmt(v) + "kg に設定"); }
     });
+  });
+  document.getElementById("sharebtn").addEventListener("click", async ()=>{
+    const json = JSON.stringify(state, null, 1);
+    const fname = "big3-backup-" + toDateInput(new Date().toISOString()) + ".json";
+    try{
+      const file = new File([json], fname, {type:"application/json"});
+      if(navigator.canShare && navigator.canShare({files:[file]})){
+        await navigator.share({files:[file], title:fname}); return;
+      }
+    }catch(e){ if(e && e.name==="AbortError") return; }
+    const url = URL.createObjectURL(new Blob([json], {type:"application/json"}));
+    const a = document.createElement("a"); a.href=url; a.download=fname; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 1500);
+    toast("ファイルを書き出しました");
   });
   document.getElementById("exportbtn").addEventListener("click", ()=>{
     const json = JSON.stringify(state, null, 1);
-    const area = document.getElementById("exportarea");
-    area.innerHTML = '<textarea class="exp" readonly>' + esc(json) + '</textarea>';
+    document.getElementById("exportarea").innerHTML = '<textarea class="exp" readonly>' + esc(json) + '</textarea>';
     if(navigator.clipboard) navigator.clipboard.writeText(json).then(()=>toast("クリップボードにコピーしました")).catch(()=>{});
+  });
+  document.getElementById("importfile").addEventListener("change", e=>{
+    const f = e.target.files && e.target.files[0]; if(!f) return;
+    const rd = new FileReader();
+    rd.onload = ()=>importState(String(rd.result));
+    rd.onerror = ()=>toast("ファイルの読み込みに失敗しました");
+    rd.readAsText(f);
+  });
+  document.getElementById("importpastebtn").addEventListener("click", ()=>{
+    const area = document.getElementById("importarea");
+    area.innerHTML = '<textarea class="exp" id="importtext" placeholder="バックアップJSONを貼り付け"></textarea>' +
+      '<button class="bigbtn" id="importgo" style="margin-top:8px">取り込む</button>';
+    document.getElementById("importgo").addEventListener("click", ()=>importState(document.getElementById("importtext").value));
   });
   document.getElementById("wipebtn").addEventListener("click", ()=>{
     if(confirm("全データを削除して初期状態に戻しますか?")){
@@ -702,8 +855,26 @@ function renderSettings(){
   });
 }
 
+// バックアップJSONの検証と復元
+function importState(text){
+  let s;
+  try{ s = JSON.parse(text); }catch(e){ toast("JSONの解析に失敗しました"); return; }
+  if(!s || typeof s!=="object" || !s.lifts || !Array.isArray(s.sessions)){
+    toast("形式が不正です(lifts と sessions が必要)"); return;
+  }
+  if(!confirm("現在のデータを、読み込んだ内容で置き換えます。よろしいですか?")) return;
+  migrate(s);
+  state = s;
+  recompute(); save();
+  tab = "today";
+  document.querySelectorAll("nav button").forEach(x=>x.classList.toggle("active", x.dataset.tab==="today"));
+  render();
+  toast("データを読み込みました(" + state.sessions.length + "件)");
+}
+
 /* ---- 起動 ---- */
 render();
+if(navigator.storage && navigator.storage.persist){ navigator.storage.persist().catch(()=>{}); }
 if("serviceWorker" in navigator){
   window.addEventListener("load", ()=>navigator.serviceWorker.register("sw.js").catch(()=>{}));
 }
