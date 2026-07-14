@@ -120,6 +120,8 @@ h2.sect{font-size:.8rem;color:var(--muted);font-weight:600;margin:18px 2px 8px;l
 .sesrow.clickable{cursor:pointer}
 .sesrow .edit{background:none;border:none;color:var(--muted);font-size:1rem;padding:8px 4px;cursor:pointer;flex:none}
 .inlinewarn{color:var(--warn);font-size:.74rem;margin-top:6px;line-height:1.5}
+.rpehint{color:var(--ink2);font-size:.76rem;margin-top:7px;line-height:1.5;display:flex;gap:6px;align-items:baseline}
+.rpehint b{color:var(--accent);font-weight:800;font-variant-numeric:tabular-nums;flex:none}
 .checkline{display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--ink2);margin-bottom:14px}
 .checkline input{width:20px;height:20px;accent-color:var(--accent)}
 .bigbtn{
@@ -200,6 +202,18 @@ const LIFT_JA = {bench:"ベンチプレス", squat:"スクワット", dead:"デ�
 const LIFT_SHORT = {bench:"ベンチ", squat:"スクワット", dead:"デッド"};
 const LIFT_COLOR = {bench:"var(--c-bench)", squat:"var(--c-squat)", dead:"var(--c-dead)"};
 const LIFT_HEX = {bench:"#3987e5", squat:"#199e70", dead:"#c98500"};
+// RPEの目安(RIR=あと何回残せるか)。選択時に意味を提示する
+const RPE_DESC = {
+  6:   "あと4回以上余裕 — 軽い・速い",
+  6.5: "あと3〜4回残せる",
+  7:   "あと3回残せる(RIR3)— バックオフ下限の目安",
+  7.5: "あと2〜3回残せる",
+  8:   "あと2回残せる(RIR2)— 基準の中心",
+  8.5: "あと1〜2回。最終レップが少しきつい",
+  9:   "あと1回だけ残せる(RIR1)",
+  9.5: "あと1回できるか五分",
+  10:  "限界。もう1回は不可能(RIR0)"
+};
 
 // RTS式 RPE→%1RM 換算表(実効レップ = reps + (10 - RPE))
 const PCT = [100,95.5,92.2,89.2,86.3,83.7,81.1,78.6,76.2,73.9,71.7,69.5,67.4,65.4];
@@ -221,7 +235,7 @@ const DL_PCT  = 0.70;    // ディロード
 function defaultState(){
   return {
     v:2, cutMode:true, stage:1, compliant:0,
-    lifts:{ bench:{e1rm:100,e1rm0:100}, squat:{e1rm:157.5,e1rm0:157.5}, dead:{e1rm:154,e1rm0:154} },
+    lifts:{ bench:{e1rm:102.5,e1rm0:102.5}, squat:{e1rm:157.5,e1rm0:157.5}, dead:{e1rm:154,e1rm0:154} },
     sessions:[]
   };
 }
@@ -528,7 +542,7 @@ function buildSheet(){
     html += '<div id="topsec"' + (d.topDone?'':' style="display:none"') + '><div class="fgroup"><div class="lab"><span>トップセット 重量</span><span class="pct" id="toppct"></span></div>' +
       '<div class="steprow">' + stepperHTML("top-w", d.top.w, 2.5, "kg") + stepperHTML("top-reps", d.top.reps, 1, "レップ") + '</div></div>' +
       '<div class="fgroup"><div class="lab"><span>トップセット RPE</span></div>' + chipsHTML("top-rpe", d.top.rpe) +
-      '<div class="inlinewarn" id="topwarn"></div></div></div>';
+      '<div class="rpehint" id="tophint"></div><div class="inlinewarn" id="topwarn"></div></div></div>';
   }
   html += '<div class="fgroup"><div class="lab"><span>バックオフ 重量</span><span class="pct" id="bopct"></span></div>' +
     '<div class="steprow">' + stepperHTML("bo-w", d.backoff.w, 2.5, "kg") + '</div></div>' +
@@ -536,7 +550,7 @@ function buildSheet(){
       '<span class="setctl"><button type="button" id="setminus">−</button><b id="setcount">' + d.backoff.setReps.length + '</b>セット<button type="button" id="setplus">+</button></span></div>' +
     '<div class="repsrow" id="bosets"></div></div>' +
     '<div class="fgroup"><div class="lab"><span>バックオフ 最終セットRPE</span></div>' + chipsHTML("bo-rpe", d.backoff.rpe) +
-    '<div class="inlinewarn" id="bowarn"></div></div>' +
+    '<div class="rpehint" id="bohint"></div><div class="inlinewarn" id="bowarn"></div></div>' +
     '<button class="bigbtn" id="shsave">' + (d.editId!=null ? '更新する' : '保存する') + '</button>';
   $sheet.innerHTML = html;
 
@@ -595,7 +609,11 @@ function liveCheck(){
   if(boPct > 80.4) bw.push("⚠ 80%1RM(" + fmt(floor25(d.e*BO_MAX)) + "kg)を超えています — 基準は70–80%");
   if(d.backoff.rpe > 8) bw.push("⚠ RPE" + d.backoff.rpe + " は基準(7–8)超過。記録は可能ですが次回処方が下がります");
   document.getElementById("bowarn").innerHTML = bw.join("<br>");
+  const bh = document.getElementById("bohint");
+  if(bh) bh.innerHTML = '<b>RPE' + d.backoff.rpe + '</b><span>' + esc(RPE_DESC[d.backoff.rpe]||"") + '</span>';
   if(d.hasTop){
+    const th = document.getElementById("tophint");
+    if(th) th.innerHTML = '<b>RPE' + d.top.rpe + '</b><span>' + esc(RPE_DESC[d.top.rpe]||"") + '</span>';
     const topEl = document.getElementById("toppct");
     if(topEl){
       topEl.textContent = (d.top.w/d.e*100).toFixed(0) + "%1RM";
