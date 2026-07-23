@@ -68,6 +68,10 @@ nav button .ic{font-size:1.25rem;line-height:1}
 .rxbox .sub{font-size:.7rem;color:var(--muted);margin-top:3px;font-variant-numeric:tabular-nums}
 .rxnote{font-size:.72rem;color:var(--muted);margin-top:9px;display:flex;justify-content:space-between}
 .rxnote .tap{color:var(--accent);font-weight:600}
+.weekline{font-size:.7rem;color:var(--ink2);margin-top:8px;display:flex;align-items:center;gap:8px}
+.weekbar{height:5px;background:var(--hairline);border-radius:99px;overflow:hidden;flex:1}
+.weekbar span{display:block;height:100%;background:var(--accent);border-radius:99px}
+.stopcard{border-color:rgba(230,103,103,.55);cursor:default}
 .warnbanner{background:var(--warnbg);border:1px solid rgba(230,103,103,.4);color:var(--warn);
   border-radius:12px;padding:10px 12px;font-size:.8rem;margin-bottom:12px;line-height:1.5}
 h2.sect{font-size:.8rem;color:var(--muted);font-weight:600;margin:18px 2px 8px;letter-spacing:.05em}
@@ -124,6 +128,10 @@ h2.sect{font-size:.8rem;color:var(--muted);font-weight:600;margin:18px 2px 8px;l
 .rpehint b{color:var(--accent);font-weight:800;font-variant-numeric:tabular-nums;flex:none}
 .checkline{display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--ink2);margin-bottom:14px}
 .checkline input{width:20px;height:20px;accent-color:var(--accent)}
+.choice{display:flex;gap:6px}
+.choice button{flex:1;min-height:42px;border:1px solid var(--hairline);border-radius:10px;background:var(--card2);color:var(--ink2);font:inherit;font-size:.8rem;font-weight:700}
+.choice button.sel{background:var(--accent);border-color:var(--accent);color:white}
+.textinput{width:100%;background:var(--card2);border:1px solid var(--hairline);border-radius:10px;color:var(--ink);font:inherit;padding:11px 12px;margin-top:8px;outline:none}
 .bigbtn{
   width:100%;min-height:54px;border:none;border-radius:14px;background:var(--accent);color:#fff;
   font:inherit;font-size:1.05rem;font-weight:800;cursor:pointer;
@@ -229,12 +237,15 @@ function fmt(x){ return (Math.round(x*10)/10).toLocaleString("ja-JP",{minimumFra
 
 const TOP_PCT = 0.863;   // 3レップ @RPE8 相当
 const BO_PCT  = 0.75;    // バックオフ中央値(帯 70–80%)
+const BO_MIN  = 0.70;
 const BO_MAX  = 0.80;    // 固定ルール上限
 const DL_PCT  = 0.70;    // ディロード
+const CALIBRATION_SESSIONS = 4;
 
 function defaultState(){
   return {
-    v:2, cutMode:true, stage:1, compliant:0,
+    v:3, cutMode:true, stage:1, compliant:0,
+    weeklyTargets:{bench:8,squat:4,dead:4},
     lifts:{ bench:{e1rm:102.5,e1rm0:102.5}, squat:{e1rm:157.5,e1rm0:157.5}, dead:{e1rm:154,e1rm0:154} },
     sessions:[]
   };
@@ -251,6 +262,7 @@ function load(){
 function migrate(s){
   if(typeof s.compliant!=="number") s.compliant = 0;
   if(!Array.isArray(s.sessions)) s.sessions = [];
+  if(!s.weeklyTargets) s.weeklyTargets = {bench:8,squat:4,dead:4};
   for(const l of LIFTS){
     if(!s.lifts[l]) s.lifts[l] = {e1rm: defaultState().lifts[l].e1rm};
     if(typeof s.lifts[l].e1rm0 !== "number"){
@@ -258,7 +270,11 @@ function migrate(s){
       s.lifts[l].e1rm0 = first ? first.e1rmBefore : s.lifts[l].e1rm;
     }
   }
-  s.v = 2;
+  for(const x of s.sessions){
+    if(!x.readiness) x.readiness = {recovery:"normal", pain:false};
+    if(typeof x.deviationReason!=="string") x.deviationReason = "";
+  }
+  s.v = 3;
 }
 function save(){ localStorage.setItem("big3state_v1", JSON.stringify(state)); }
 
@@ -275,52 +291,88 @@ function boSetReps(bo){
 function boSets(bo){ return boSetReps(bo).length; }
 function boVolume(bo){ return boSetReps(bo).reduce((a,b)=>a+(+b||0),0); }
 
-// ディロード判定: 直近2回トップRPE≥9、または3セッション前よりe1RMが2%以上低下
+function sessionSets(s){ return (s.top?1:0) + boSets(s.backoff); }
+function weeklySets(lift, atDate, excludeId){
+  const end = new Date(atDate||Date.now()).getTime();
+  const start = end - 7*86400000;
+  return state.sessions.filter(s=>s.lift===lift && s.id!==excludeId && new Date(s.date).getTime()>start && new Date(s.date).getTime()<=end)
+    .reduce((n,s)=>n+sessionSets(s),0);
+}
+function calibrationCount(lift){
+  return state.sessions.filter(s=>s.lift===lift && s.type==="normal" && s.top).length;
+}
+function missedReps(s){
+  if(!s || !s.prescribed || !s.backoff) return false;
+  const actual = boSetReps(s.backoff), target = s.prescribed.backoff;
+  return actual.length < target.sets || actual.some(r=>r<target.reps);
+}
+function fatigueFlag(s){
+  return !!(s && ((s.top && s.top.rpe>=9) || (s.backoff && s.backoff.rpe>=8.5) || missedReps(s) || (s.readiness && s.readiness.recovery==="bad")));
+}
+function activePain(lift){
+  const ss = state.sessions.filter(s=>s.lift===lift);
+  return !!(ss.length && ss[ss.length-1].readiness && ss[ss.length-1].readiness.pain);
+}
+
+// 複数条件ディロード: 痛みは別扱い。未達2連続、RPE9×2+e1RM低下、直近3回中疲労2回。
 function needsDeload(lift){
   const ss = state.sessions.filter(s=>s.lift===lift);
   let cut = -1;
   ss.forEach((s,i)=>{ if(s.type==="deload") cut = i; });
   const recent = ss.slice(cut+1);
   const withTop = recent.filter(s=>s.top);
+  if(recent.length>=2 && recent.slice(-2).every(missedReps)) return true;
   if(withTop.length>=2){
     const [a,b] = withTop.slice(-2);
-    if(a.top.rpe>=9 && b.top.rpe>=9) return true;
+    if(a.top.rpe>=9 && b.top.rpe>=9 && b.e1rmAfter<a.e1rmBefore) return true;
   }
-  if(recent.length>=4){
-    const nowE = recent[recent.length-1].e1rmAfter;
-    const prevE = recent[recent.length-4].e1rmAfter;
-    if(nowE <= prevE*0.98) return true;
-  }
+  if(recent.slice(-3).filter(fatigueFlag).length>=2) return true;
   return false;
 }
 
 // 1セッション分の更新(ライブ保存と再計算の両方で共用)。ctx を破壊的に進める。
-function stepUpdate(ctx, lift, type, top, bo){
+function stepUpdate(ctx, lift, type, top, bo, meta){
   const old = ctx.e1rm[lift];
   const managed = liftIdx(lift) < ctx.stage;
   const frontier = liftIdx(lift) === ctx.stage-1 && ctx.stage <= 3;
   const flags = [];
   if(top && top.rpe > 8) flags.push("トップセットRPE " + top.rpe + "(基準は8以下)");
   if(bo){
-    if(bo.w > old*BO_MAX + 0.01) flags.push("バックオフ " + fmt(bo.w) + "kg は80%1RM(" + fmt(floor25(old*BO_MAX)) + "kg)超過");
-    if(bo.rpe > 8) flags.push("バックオフRPE " + bo.rpe + "(基準は7–8)");
+    if(type==="normal" || type==="maintain"){
+      if(bo.w < old*BO_MIN - 0.01) flags.push("バックオフ " + fmt(bo.w) + "kg は70%1RM(" + fmt(floor25(old*BO_MIN)) + "kg)未満");
+      if(bo.w > old*BO_MAX + 0.01) flags.push("バックオフ " + fmt(bo.w) + "kg は80%1RM(" + fmt(floor25(old*BO_MAX)) + "kg)超過");
+      if(bo.rpe < 7) flags.push("バックオフ最終RPE " + bo.rpe + "(基準は7–8)");
+      if(bo.rpe > 8) flags.push("バックオフRPE " + bo.rpe + "(基準は7–8)");
+    }
   }
   const reps = boSetReps(bo);
   let obs = null;
   if(top) obs = e1rmFrom(top.w, top.reps, top.rpe);
-  else if(bo && bo.rpe && reps.length) obs = e1rmFrom(bo.w, reps[reps.length-1], bo.rpe);
+  // バックオフは累積疲労の影響を受けるため、トップ未実施時はe1RMを更新しない
   let newE = old;
   if(obs !== null && type !== "deload"){
-    const capUp = managed ? old*(ctx.cutMode ? 0.010 : 0.020) : 0;
+    let capUp = managed ? old*(ctx.cutMode ? 0.010 : 0.020) : 0;
+    const count = ctx.topCounts[lift];
+    const dir = obs>old ? "up" : obs<old ? "down" : "flat";
+    if(count<CALIBRATION_SESSIONS && dir==="up" && ctx.lastDirections[lift]!=="up") capUp=0;
     const capDown = old*0.025;
     newE = old + clamp(0.4*(obs-old), -capDown, capUp);
     newE = Math.round(newE*10)/10;
   }
+  if(top){
+    ctx.topCounts[lift]++;
+    ctx.lastDirections[lift] = obs>old ? "up" : obs<old ? "down" : "flat";
+  }
   ctx.e1rm[lift] = newE;
+  const sessionInfo = {top, backoff:bo, readiness:(meta&&meta.readiness)||{recovery:"normal",pain:false}, prescribed:meta&&meta.prescribed, flags, e1rmBefore:old, e1rmAfter:newE};
+  ctx.recent[lift].push(sessionInfo);
   let advanced = null;
+  const lastTwo = ctx.recent[lift].slice(-2);
+  const calibrated = ctx.topCounts[lift]>=CALIBRATION_SESSIONS;
+  const stable = lastTwo.length>=2 && lastTwo.every(x=>!missedReps(x) && !(x.top&&x.top.rpe>=9));
   if(frontier && type==="normal" && flags.length===0){
     ctx.compliant++;
-    if(ctx.compliant>=4){
+    if(ctx.compliant>=4 && calibrated && stable){
       ctx.stage++; ctx.compliant=0;
       advanced = ctx.stage<=3 ? LIFT_JA[LIFTS[ctx.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました";
     }
@@ -331,10 +383,10 @@ function stepUpdate(ctx, lift, type, top, bo){
 // 全セッションを日付順に再生し、e1RM・段階・各セッションの記録値を再構築(削除/編集/日付変更後の整合を保証)
 function recompute(){
   state.sessions.sort((a,b)=> (new Date(a.date)-new Date(b.date)) || (a.id-b.id));
-  const ctx = { e1rm:{}, stage:1, compliant:0, cutMode: state.cutMode };
-  for(const l of LIFTS) ctx.e1rm[l] = state.lifts[l].e1rm0;
+  const ctx = { e1rm:{}, stage:1, compliant:0, cutMode: state.cutMode, topCounts:{}, lastDirections:{}, recent:{} };
+  for(const l of LIFTS){ ctx.e1rm[l] = state.lifts[l].e1rm0; ctx.topCounts[l]=0; ctx.lastDirections[l]=null; ctx.recent[l]=[]; }
   for(const s of state.sessions){
-    const r = stepUpdate(ctx, s.lift, s.type, s.top, s.backoff);
+    const r = stepUpdate(ctx, s.lift, s.type, s.top, s.backoff, s);
     s.e1rmBefore = r.e1rmBefore; s.e1rmObs = r.e1rmObs; s.e1rmAfter = r.e1rmAfter; s.flags = r.flags;
   }
   for(const l of LIFTS) state.lifts[l].e1rm = ctx.e1rm[l];
@@ -344,26 +396,41 @@ function recompute(){
 
 function prescribe(lift){
   const e = state.lifts[lift].e1rm;
+  if(activePain(lift)) return {type:"stop",e,top:null,backoff:null};
   if(needsDeload(lift)){
     return { type:"deload", e,
       top:null,
       backoff:{ w:floor25(e*DL_PCT), reps:5, sets:2, rpeLabel:"~6" } };
   }
-  const sets = state.cutMode ? 3 : 4;
+  const used = weeklySets(lift, Date.now());
+  const target = state.weeklyTargets[lift];
+  if(used>=target) return {type:"technique",e,used,target,top:null,
+    backoff:{w:floor25(e*DL_PCT),reps:5,sets:2,rpeLabel:"6以下"}};
+  let boW = floor25(e*BO_PCT);
+  const last = state.sessions.filter(s=>s.lift===lift && s.type==="normal" && s.backoff).slice(-1)[0];
+  if(last){
+    if(last.backoff.rpe>=9 || missedReps(last)) boW-=5;
+    else if(last.backoff.rpe>=8.5) boW-=2.5;
+    else if(last.backoff.rpe<=6){
+      const prev = state.sessions.filter(s=>s.lift===lift && s.type==="normal" && s.backoff).slice(-2,-1)[0];
+      if(prev && prev.backoff.rpe<=6) boW+=2.5;
+    }
+  }
+  boW = clamp(boW, floor25(e*BO_MIN), floor25(e*BO_MAX));
   return { type: isManaged(lift) ? "normal" : "maintain", e,
     top:{ w:floor25(e*TOP_PCT), reps:3, rpe:8 },
-    backoff:{ w:floor25(e*BO_PCT), reps:6, sets, rpeLabel:"7–8" } };
+    backoff:{ w:boW, reps:6, sets:3, rpeLabel:"最終7–8" }, used, target };
 }
 
 // 保存時: セッションを追加/更新 → 全再計算(盛り防止の中核は stepUpdate 内)
-function applySession(lift, type, top, backoff, dateISO, editId){
+function applySession(lift, type, top, backoff, dateISO, editId, readiness, deviationReason, prescribed){
   const stageBefore = state.stage;
   let ses;
   if(editId != null){
     ses = state.sessions.find(s=>s.id===editId);
-    Object.assign(ses, { lift, type, top: top||null, backoff: backoff||null, date: dateISO });
+    Object.assign(ses, { lift, type, top: top||null, backoff: backoff||null, date: dateISO, readiness:readiness||ses.readiness, deviationReason:deviationReason||"", prescribed:prescribed||ses.prescribed });
   } else {
-    ses = { id: Date.now(), date: dateISO, lift, type, top: top||null, backoff: backoff||null };
+    ses = { id: Date.now(), date: dateISO, lift, type, top: top||null, backoff: backoff||null, readiness:readiness||{recovery:"normal",pain:false}, deviationReason:deviationReason||"", prescribed:prescribed||null };
     state.sessions.push(ses);
   }
   recompute();
@@ -400,7 +467,8 @@ document.querySelectorAll("nav button").forEach(b=>{
 
 function stageText(){
   if(state.stage>3) return '全種目導入済み';
-  return '段階 <b>' + state.stage + '/3</b> — ' + LIFT_SHORT[LIFTS[state.stage-1]] + '導入中(基準内 ' + state.compliant + '/4回)';
+  const l=LIFTS[state.stage-1], cal=Math.min(calibrationCount(l),CALIBRATION_SESSIONS);
+  return '段階 <b>' + state.stage + '/3</b> — ' + LIFT_SHORT[l] + '導入中(較正 ' + cal + '/4・基準内 ' + Math.min(state.compliant,4) + '/4)';
 }
 
 function render(){
@@ -421,7 +489,14 @@ function renderToday(){
   }
   for(const l of LIFTS){
     const p = prescribe(l);
+    if(p.type==="stop"){
+      html += '<div class="card stopcard"><div class="lifthead"><span class="dot" style="background:' + LIFT_COLOR[l] + '"></span>' +
+        '<span class="liftname">' + LIFT_JA[l] + '</span><span class="badge deload">通常処方停止</span></div>' +
+        '<div class="warnbanner" style="margin:0">直近記録に痛みがあります。通常トレーニングを中止し、必要に応じて医療専門職へ相談してください。誤入力なら履歴から編集できます。</div></div>';
+      continue;
+    }
     const badge = p.type==="deload" ? '<span class="badge deload">ディロード</span>'
+      : p.type==="technique" ? '<span class="badge maintain">週上限・技術練習</span>'
       : p.type==="maintain" ? '<span class="badge maintain">維持(未導入)</span>'
       : '<span class="badge active">進行中</span>';
     let boxes = "";
@@ -433,16 +508,18 @@ function renderToday(){
     boxes += '<div class="rxbox"><div class="lab">バックオフ</div>' +
       '<div class="val">' + fmt(p.backoff.w) + '<small>kg</small></div>' +
       '<div class="sub">' + p.backoff.reps + '×' + p.backoff.sets + 'セット @RPE' + p.backoff.rpeLabel + '</div></div>';
-    const pctInfo = 'バックオフ ' + (p.backoff.w/p.e*100).toFixed(0) + '%1RM(上限' + fmt(floor25(p.e*BO_MAX)) + 'kg)';
+    const pctInfo = 'バックオフ ' + (p.backoff.w/p.e*100).toFixed(0) + '%1RM(許容' + fmt(floor25(p.e*BO_MIN)) + '–' + fmt(floor25(p.e*BO_MAX)) + 'kg)';
+    const used = p.used==null ? weeklySets(l,Date.now()) : p.used, target=state.weeklyTargets[l];
+    const week = '<div class="weekline"><span>直近7日 ' + used + '/' + target + 'セット</span><div class="weekbar"><span style="width:' + Math.min(100,used/target*100) + '%"></span></div></div>';
     html += '<div class="card liftcard" data-lift="' + l + '">' +
       '<div class="lifthead"><span class="dot" style="background:' + LIFT_COLOR[l] + '"></span>' +
       '<span class="liftname">' + LIFT_JA[l] + '</span>' + badge + '</div>' +
       '<div class="rx">' + boxes + '</div>' +
-      '<div class="rxnote"><span>' + pctInfo + '</span><span class="tap">タップして記録 →</span></div></div>';
+      '<div class="rxnote"><span>' + pctInfo + '</span><span class="tap">タップして記録 →</span></div>' + week + '</div>';
   }
   html += '<p class="note" style="padding:0 4px">処方は推定1RM(現在: ベンチ' + fmt(state.lifts.bench.e1rm) +
     ' / スクワット' + fmt(state.lifts.squat.e1rm) + ' / デッド' + fmt(state.lifts.dead.e1rm) +
-    'kg)から自動算出。端数は切り捨て。' + (state.cutMode ? '<b>減量モード:上昇は1回あたり+1%まで・バックオフ3セット。</b>' : '') + '</p>';
+    'kg)から自動算出。端数は切り捨て。' + (state.cutMode ? '<b>減量モード:単発の上振れでは増量せず、e1RM維持を成功とします。</b>' : '') + '</p>';
   $view.innerHTML = html;
   $view.querySelectorAll(".liftcard").forEach(c=>{
     c.addEventListener("click", ()=>openSheet(c.dataset.lift));
@@ -465,7 +542,9 @@ function openSheet(lift, edit){
       top: edit.top ? {w:edit.top.w, reps:edit.top.reps, rpe:edit.top.rpe}
                     : {w:floor25(state.lifts[lift].e1rm*TOP_PCT), reps:3, rpe:8},
       backoff: bo ? {w:bo.w, setReps:boSetReps(bo), rpe:bo.rpe} : {w:0, setReps:[6,6,6], rpe:8},
-      e: state.lifts[lift].e1rm
+      e: state.lifts[lift].e1rm,
+      readiness: edit.readiness || {recovery:"normal",pain:false}, deviationReason:edit.deviationReason||"",
+      prescribed: edit.prescribed || null
     };
   } else {
     const p = prescribe(lift);
@@ -473,8 +552,9 @@ function openSheet(lift, edit){
       lift, type: p.type, editId: null, date: toDateInput(new Date().toISOString()),
       hasTop: !!p.top, topDone: !!p.top,
       top: p.top ? {w:p.top.w, reps:p.top.reps, rpe:8} : {w:0,reps:3,rpe:8},
-      backoff: {w:p.backoff.w, setReps:Array(p.backoff.sets).fill(p.backoff.reps), rpe: p.type==="deload"?6:8},
-      e: p.e
+      backoff: {w:p.backoff.w, setReps:Array(p.backoff.sets).fill(p.backoff.reps), rpe: (p.type==="deload"||p.type==="technique")?6:8},
+      e: p.e, readiness:{recovery:"normal",pain:false}, deviationReason:"",
+      prescribed:{top:p.top?{...p.top}:null,backoff:{w:p.backoff.w,reps:p.backoff.reps,sets:p.backoff.sets}}
     };
   }
   buildSheet();
@@ -498,6 +578,10 @@ function chipsHTML(id, sel){
   return '<div class="chips" data-id="' + id + '">' + vals.map(v=>
     '<button type="button" data-v="' + v + '" class="' + (v===sel ? (v>8?"selwarn":"sel") : "") + '">' + v + '</button>'
   ).join("") + '</div>';
+}
+function choiceHTML(id, sel){
+  const vals=[['good','良好'],['normal','普通'],['bad','悪い']];
+  return '<div class="choice" id="'+id+'">'+vals.map(x=>'<button type="button" data-v="'+x[0]+'" class="'+(sel===x[0]?'sel':'')+'">'+x[1]+'</button>').join('')+'</div>';
 }
 
 function repStepperHTML(idx, val){
@@ -537,6 +621,8 @@ function buildSheet(){
   }
   html += '<div class="fgroup"><div class="lab"><span>記録日</span></div>' +
     '<input type="date" class="dateinput" id="sh-date" value="' + d.date + '"></div>';
+  html += '<div class="fgroup"><div class="lab"><span>今日の回復状態</span></div>' + choiceHTML('recovery',d.readiness.recovery) + '</div>' +
+    '<label class="checkline"><input type="checkbox" id="pain"' + (d.readiness.pain?' checked':'') + '><span>この種目で痛みがあった</span></label>';
   if(d.hasTop){
     html += '<label class="checkline"><input type="checkbox" id="topskip"' + (d.topDone?'':' checked') + '><span>トップセットは実施しなかった</span></label>';
     html += '<div id="topsec"' + (d.topDone?'':' style="display:none"') + '><div class="fgroup"><div class="lab"><span>トップセット 重量</span><span class="pct" id="toppct"></span></div>' +
@@ -551,6 +637,8 @@ function buildSheet(){
     '<div class="repsrow" id="bosets"></div></div>' +
     '<div class="fgroup"><div class="lab"><span>バックオフ 最終セットRPE</span></div>' + chipsHTML("bo-rpe", d.backoff.rpe) +
     '<div class="rpehint" id="bohint"></div><div class="inlinewarn" id="bowarn"></div></div>' +
+    '<div class="fgroup" id="reasonwrap" style="display:none"><div class="lab"><span>処方から外れた理由</span></div>' +
+    '<input class="textinput" id="reason" maxlength="120" placeholder="例: プレート都合、入力忘れ" value="' + esc(d.deviationReason) + '"></div>' +
     '<button class="bigbtn" id="shsave">' + (d.editId!=null ? '更新する' : '保存する') + '</button>';
   $sheet.innerHTML = html;
 
@@ -575,6 +663,11 @@ function buildSheet(){
   });
   document.getElementById("setminus").addEventListener("click", ()=>setCount(sheetData.backoff.setReps.length-1));
   document.getElementById("setplus").addEventListener("click", ()=>setCount(sheetData.backoff.setReps.length+1));
+  document.querySelectorAll('#recovery button').forEach(b=>b.addEventListener('click',()=>{
+    sheetData.readiness.recovery=b.dataset.v;
+    document.querySelectorAll('#recovery button').forEach(x=>x.classList.toggle('sel',x===b));
+  }));
+  document.getElementById('pain').addEventListener('change',e=>sheetData.readiness.pain=e.target.checked);
   $sheet.querySelectorAll(".chips").forEach(ch=>{
     ch.querySelectorAll("button").forEach(b=>{
       b.addEventListener("click", ()=>{
@@ -606,9 +699,15 @@ function liveCheck(){
   boEl.textContent = boPct.toFixed(0) + "%1RM";
   boEl.classList.toggle("over", boPct > 80.4);
   const bw = [];
-  if(boPct > 80.4) bw.push("⚠ 80%1RM(" + fmt(floor25(d.e*BO_MAX)) + "kg)を超えています — 基準は70–80%");
-  if(d.backoff.rpe > 8) bw.push("⚠ RPE" + d.backoff.rpe + " は基準(7–8)超過。記録は可能ですが次回処方が下がります");
+  const normalBo=d.type==="normal"||d.type==="maintain";
+  if(normalBo && boPct < 69.6) bw.push("⚠ 70%1RM(" + fmt(floor25(d.e*BO_MIN)) + "kg)未満です — 基準は70–80%");
+  if(normalBo && boPct > 80.4) bw.push("⚠ 80%1RM(" + fmt(floor25(d.e*BO_MAX)) + "kg)を超えています — 基準は70–80%");
+  if(normalBo && d.backoff.rpe < 7) bw.push("⚠ 最終RPE" + d.backoff.rpe + " は基準(7–8)未満です");
+  if(normalBo && d.backoff.rpe > 8) bw.push("⚠ RPE" + d.backoff.rpe + " は基準(7–8)超過。記録は可能ですが次回処方が下がります");
   document.getElementById("bowarn").innerHTML = bw.join("<br>");
+  const deviates = normalBo && (boPct<69.6 || boPct>80.4 || d.backoff.rpe<7 || d.backoff.rpe>8 ||
+    (d.prescribed && d.prescribed.backoff && d.backoff.w>d.prescribed.backoff.w+0.01));
+  const rw=document.getElementById('reasonwrap'); if(rw) rw.style.display=deviates?'':'none';
   const bh = document.getElementById("bohint");
   if(bh) bh.innerHTML = '<b>RPE' + d.backoff.rpe + '</b><span>' + esc(RPE_DESC[d.backoff.rpe]||"") + '</span>';
   if(d.hasTop){
@@ -634,7 +733,9 @@ function saveSheet(){
   if(d.backoff.w<=0 || !reps.length){ toast("バックオフの値を確認してください"); return; }
   const dateISO = fromDateInput(document.getElementById("sh-date").value);
   const bo = {w:d.backoff.w, setReps:reps, rpe:d.backoff.rpe};
-  const {ses, advanced} = applySession(d.lift, d.type, top, bo, dateISO, d.editId);
+  const reasonEl=document.getElementById('reason'), reason=reasonEl?reasonEl.value.trim():"";
+  if(document.getElementById('reasonwrap').style.display!=="none" && !reason){ toast("処方から外れた理由を入力してください"); return; }
+  const {ses, advanced} = applySession(d.lift, d.type, top, bo, dateISO, d.editId, {...d.readiness}, reason, d.prescribed);
   closeSheet();
   let msg = (d.editId!=null ? "更新しました。" : "保存しました。") + LIFT_SHORT[d.lift] + " e1RM: " + fmt(ses.e1rmBefore) + " → <b>" + fmt(ses.e1rmAfter) + "kg</b>";
   if(ses.flags.length) msg += '<br><span style="color:var(--warn)">⚠ 基準超過を記録: ' + esc(ses.flags[0]) + '</span>';
@@ -682,10 +783,16 @@ function renderHistory(){
       if(s.top) l2 += "T " + fmt(s.top.w) + "×" + s.top.reps + "@" + s.top.rpe + "  ";
       if(s.backoff){ const rr = boSetReps(s.backoff); l2 += "B " + fmt(s.backoff.w) + "×(" + rr.join("+") + ")@" + s.backoff.rpe; }
       l2 += "  → e1RM " + fmt(s.e1rmAfter);
+      const meta=[];
+      if(s.readiness && s.readiness.recovery==="bad") meta.push('回復悪い');
+      if(s.readiness && s.readiness.pain) meta.push('痛みあり');
+      if(missedReps(s)) meta.push('レップ未達');
+      if(s.deviationReason) meta.push('理由: '+s.deviationReason);
       return '<div class="sesrow"><span class="dt">' + dts + '</span>' +
         '<div class="body"><div class="l1"><span class="dot" style="width:8px;height:8px;background:' + LIFT_COLOR[s.lift] + '"></span>' +
         LIFT_SHORT[s.lift] + (s.type==="deload"?' <span class="badge deload">ディロード</span>':"") + '</div>' +
         '<div class="l2">' + l2 + '</div>' +
+        (meta.length ? '<div class="flag">' + esc(meta.join(' / ')) + '</div>' : '') +
         (s.flags.length ? '<div class="flag">⚠ ' + esc(s.flags.join(" / ")) + '</div>' : "") + '</div>' +
         '<button class="edit" data-edit="' + s.id + '">✎</button>' +
         '<button class="del" data-id="' + s.id + '">✕</button></div>';
@@ -787,9 +894,16 @@ function attachChartEvents(){
 /* ---- 設定 ---- */
 function renderSettings(){
   let html = '<div class="card">';
-  html += '<div class="setrow"><div><div class="t">減量モード</div><div class="sub">e1RM上昇を+1%/回に制限、バックオフ3セット。減量中は維持=成功。</div></div>' +
+  html += '<div class="setrow"><div><div class="t">減量モード</div><div class="sub">単発の上振れでは増量せず、e1RM維持を成功として表示。回復良好ならセット数は維持。</div></div>' +
     '<label class="switch"><input type="checkbox" id="cutmode" ' + (state.cutMode?"checked":"") + '><span class="sl"></span></label></div>';
   html += '</div>';
+
+  html += '<h2 class="sect">直近7日のセット上限</h2><div class="card">';
+  for(const l of LIFTS){
+    html += '<div class="setrow"><div><div class="t">'+LIFT_JA[l]+'</div><div class="sub">現在 '+weeklySets(l,Date.now())+'セット</div></div>'+
+      '<input class="numedit weeklyedit" type="number" inputmode="numeric" min="2" max="20" step="1" data-weekly="'+l+'" value="'+state.weeklyTargets[l]+'"></div>';
+  }
+  html += '<p class="note">トップも1セットとして集計。上限到達後は通常処方を止め、70%×5×2の技術練習だけを提示します。</p></div>';
 
   html += '<h2 class="sect">基準1RM(初期値)</h2><div class="card">';
   for(const l of LIFTS){
@@ -803,13 +917,13 @@ function renderSettings(){
   html += '<p class="note">ここは計算の<b>起点(初期値)</b>。記録がある種目の現在値はセッション再生で求まるため、初期値を変えると全履歴が再計算されます。</p></div>';
 
   html += '<h2 class="sect">段階</h2><div class="card"><div class="t" style="font-size:.9rem">' + stageText().replace(/<[^>]*>/g,"") + '</div>' +
-    '<p class="note">導入はベンチ→スクワット→デッドリフトの順。現段階の種目で<b>基準内セッション(RPE・%帯とも規定内)を4回</b>記録すると自動で次へ進みます。未導入種目は維持処方(e1RM上昇なし)。手動で進める操作は意図的に用意していません。</p></div>';
+    '<p class="note">導入はベンチ→スクワット→デッドリフトの順。各種目の最初の4回はRPE較正期間。4回以上の基準内記録に加え、直近2回にRPE9・レップ未達がない場合だけ自動で次へ進みます。</p></div>';
 
   html += '<h2 class="sect">ルール(固定)</h2><div class="card"><p class="note">' +
-    '・バックオフ: <b>70–80%1RM、RPE7–8(RIR2–3)</b>。超過入力には警告。<br>' +
+    '・バックオフ: <b>70–80%1RM、最終セットRPE7–8(RIR2–3)</b>。範囲外入力には警告。<br>' +
     '・トップセット: 3レップ@RPE8(86%)— 日次の調子を測るキャリブレーション。<br>' +
-    '・e1RM更新: 観測値との差の40%だけ反映し、上昇は+1%/回(減量時)にキャップ。<b>調子が良い日でも次回処方はほぼ動かない</b>=気分による刺激量増を構造的に排除。<br>' +
-    '・ディロード: トップRPE≥9が2回連続、または3セッションでe1RM2%低下 → 70%×5×2に自動置換。</p></div>';
+    '・e1RM更新: トップセットだけを使用。観測値との差の40%を反映し、較正中の上昇は同方向が2回続いた場合のみ。<br>' +
+    '・ディロード: レップ未達2回、RPE9×2とe1RM低下、または直近3回中疲労フラグ2回 → 70%×5×2。痛みは通常処方を停止。</p></div>';
 
   html += '<h2 class="sect">データ(バックアップ/復元)</h2><div class="card">' +
     '<button class="bigbtn ghost" id="sharebtn">ファイルで書き出す(共有・保存)</button>' +
@@ -828,12 +942,16 @@ function renderSettings(){
     state.cutMode = e.target.checked; save(); render();
     toast(state.cutMode ? "減量モード ON" : "減量モード OFF");
   });
-  $view.querySelectorAll(".numedit").forEach(inp=>{
+  $view.querySelectorAll(".numedit[data-lift]").forEach(inp=>{
     inp.addEventListener("change", ()=>{
       const v = parseFloat(inp.value);
       if(v>0 && v<500){ state.lifts[inp.dataset.lift].e1rm0 = v; recompute(); save(); render(); toast(LIFT_SHORT[inp.dataset.lift] + " 基準を " + fmt(v) + "kg に設定"); }
     });
   });
+  $view.querySelectorAll('.weeklyedit').forEach(inp=>inp.addEventListener('change',()=>{
+    const v=clamp(Math.round(+inp.value||4),2,20), l=inp.dataset.weekly;
+    state.weeklyTargets[l]=v; save(); render(); toast(LIFT_SHORT[l]+'の週上限を'+v+'セットに設定');
+  }));
   document.getElementById("sharebtn").addEventListener("click", async ()=>{
     const json = JSON.stringify(state, null, 1);
     const fname = "big3-backup-" + toDateInput(new Date().toISOString()) + ".json";
