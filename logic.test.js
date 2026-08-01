@@ -60,11 +60,11 @@ run.reset();
 run.add('bench',{w:87.5,reps:3,rpe:8},{w:75,setReps:[6,6,6],rpe:8},{readiness:{recovery:'normal',pain:true}});
 assert.equal(run.prescribe('bench').type,'stop');
 
-// 4回の較正・基準内記録と直近2回の安定で次段階へ進む。
+// 全種目が最初から進行対象。各種目は独立して4回較正する。
 run.reset();
 for(let i=0;i<4;i++) run.add('bench',{w:87.5,reps:3,rpe:8},{w:75,setReps:[6,6,6],rpe:8});
 assert.equal(run.calibrationCount('bench'),4);
-assert.equal(run.getState().stage,2);
+assert.equal(run.prescribe('squat').type,'normal');
 
 // v2旧データを安全に移行。
 const old={v:2,cutMode:true,stage:1,compliant:0,lifts:{bench:{e1rm:100,e1rm0:100},squat:{e1rm:157.5,e1rm0:157.5},dead:{e1rm:154,e1rm0:154}},sessions:[]};

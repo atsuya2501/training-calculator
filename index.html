@@ -33,11 +33,6 @@ header{
   border-bottom:1px solid var(--grid);
 }
 header h1{font-size:1.05rem;font-weight:700;letter-spacing:.02em}
-.stagebadge{
-  font-size:.72rem;color:var(--ink2);background:var(--card2);
-  border:1px solid var(--hairline);border-radius:999px;padding:5px 10px;white-space:nowrap;
-}
-.stagebadge b{color:var(--accent);font-weight:700}
 main{padding:14px 14px calc(84px + var(--sab));max-width:520px;margin:0 auto}
 nav{
   position:fixed;left:0;right:0;bottom:0;z-index:10;display:flex;
@@ -190,7 +185,6 @@ textarea.exp{width:100%;height:110px;background:var(--card2);border:1px solid va
 <body>
 <header>
   <h1>BIG3進行計算機</h1>
-  <div class="stagebadge" id="stagebadge"></div>
 </header>
 <main id="view"></main>
 <nav>
@@ -244,7 +238,7 @@ const CALIBRATION_SESSIONS = 4;
 
 function defaultState(){
   return {
-    v:3, cutMode:true, stage:1, compliant:0,
+    v:3, cutMode:true,
     weeklyTargets:{bench:8,squat:4,dead:4},
     lifts:{ bench:{e1rm:102.5,e1rm0:102.5}, squat:{e1rm:157.5,e1rm0:157.5}, dead:{e1rm:154,e1rm0:154} },
     sessions:[]
@@ -260,7 +254,6 @@ function load(){
 }
 // 旧データの移行: e1rm0(基準値)が無ければ、その種目の最初のセッションの記録前e1RM(無ければ現在値)を採用
 function migrate(s){
-  if(typeof s.compliant!=="number") s.compliant = 0;
   if(!Array.isArray(s.sessions)) s.sessions = [];
   if(!s.weeklyTargets) s.weeklyTargets = {bench:8,squat:4,dead:4};
   for(const l of LIFTS){
@@ -279,8 +272,6 @@ function migrate(s){
 function save(){ localStorage.setItem("big3state_v1", JSON.stringify(state)); }
 
 function liftIdx(l){ return LIFTS.indexOf(l); }
-function isManaged(l){ return liftIdx(l) < state.stage; }        // 導入済み(進行を許可)
-function isFrontier(l){ return liftIdx(l) === state.stage - 1 && state.stage <= 3; }
 
 // バックオフのセット別レップ配列(旧データ {reps,sets} も透過的に扱う)
 function boSetReps(bo){
@@ -333,8 +324,6 @@ function needsDeload(lift){
 // 1セッション分の更新(ライブ保存と再計算の両方で共用)。ctx を破壊的に進める。
 function stepUpdate(ctx, lift, type, top, bo, meta){
   const old = ctx.e1rm[lift];
-  const managed = liftIdx(lift) < ctx.stage;
-  const frontier = liftIdx(lift) === ctx.stage-1 && ctx.stage <= 3;
   const flags = [];
   if(top && top.rpe > 8) flags.push("トップセットRPE " + top.rpe + "(基準は8以下)");
   if(bo){
@@ -351,7 +340,7 @@ function stepUpdate(ctx, lift, type, top, bo, meta){
   // バックオフは累積疲労の影響を受けるため、トップ未実施時はe1RMを更新しない
   let newE = old;
   if(obs !== null && type !== "deload"){
-    let capUp = managed ? old*(ctx.cutMode ? 0.010 : 0.020) : 0;
+    let capUp = old*(ctx.cutMode ? 0.010 : 0.020);
     const count = ctx.topCounts[lift];
     const dir = obs>old ? "up" : obs<old ? "down" : "flat";
     if(count<CALIBRATION_SESSIONS && dir==="up" && ctx.lastDirections[lift]!=="up") capUp=0;
@@ -366,32 +355,19 @@ function stepUpdate(ctx, lift, type, top, bo, meta){
   ctx.e1rm[lift] = newE;
   const sessionInfo = {top, backoff:bo, readiness:(meta&&meta.readiness)||{recovery:"normal",pain:false}, prescribed:meta&&meta.prescribed, flags, e1rmBefore:old, e1rmAfter:newE};
   ctx.recent[lift].push(sessionInfo);
-  let advanced = null;
-  const lastTwo = ctx.recent[lift].slice(-2);
-  const calibrated = ctx.topCounts[lift]>=CALIBRATION_SESSIONS;
-  const stable = lastTwo.length>=2 && lastTwo.every(x=>!missedReps(x) && !(x.top&&x.top.rpe>=9));
-  if(frontier && type==="normal" && flags.length===0){
-    ctx.compliant++;
-    if(ctx.compliant>=4 && calibrated && stable){
-      ctx.stage++; ctx.compliant=0;
-      advanced = ctx.stage<=3 ? LIFT_JA[LIFTS[ctx.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました";
-    }
-  }
-  return { e1rmBefore: old, e1rmObs: obs===null?null:Math.round(obs*10)/10, e1rmAfter: newE, flags, advanced };
+  return { e1rmBefore: old, e1rmObs: obs===null?null:Math.round(obs*10)/10, e1rmAfter: newE, flags };
 }
 
 // 全セッションを日付順に再生し、e1RM・段階・各セッションの記録値を再構築(削除/編集/日付変更後の整合を保証)
 function recompute(){
   state.sessions.sort((a,b)=> (new Date(a.date)-new Date(b.date)) || (a.id-b.id));
-  const ctx = { e1rm:{}, stage:1, compliant:0, cutMode: state.cutMode, topCounts:{}, lastDirections:{}, recent:{} };
+  const ctx = { e1rm:{}, cutMode: state.cutMode, topCounts:{}, lastDirections:{}, recent:{} };
   for(const l of LIFTS){ ctx.e1rm[l] = state.lifts[l].e1rm0; ctx.topCounts[l]=0; ctx.lastDirections[l]=null; ctx.recent[l]=[]; }
   for(const s of state.sessions){
     const r = stepUpdate(ctx, s.lift, s.type, s.top, s.backoff, s);
     s.e1rmBefore = r.e1rmBefore; s.e1rmObs = r.e1rmObs; s.e1rmAfter = r.e1rmAfter; s.flags = r.flags;
   }
   for(const l of LIFTS) state.lifts[l].e1rm = ctx.e1rm[l];
-  state.stage = ctx.stage;
-  state.compliant = ctx.compliant;
 }
 
 function prescribe(lift){
@@ -417,14 +393,13 @@ function prescribe(lift){
     }
   }
   boW = clamp(boW, floor25(e*BO_MIN), floor25(e*BO_MAX));
-  return { type: isManaged(lift) ? "normal" : "maintain", e,
+  return { type:"normal", e,
     top:{ w:floor25(e*TOP_PCT), reps:3, rpe:8 },
     backoff:{ w:boW, reps:6, sets:3, rpeLabel:"最終7–8" }, used, target };
 }
 
 // 保存時: セッションを追加/更新 → 全再計算(盛り防止の中核は stepUpdate 内)
 function applySession(lift, type, top, backoff, dateISO, editId, readiness, deviationReason, prescribed){
-  const stageBefore = state.stage;
   let ses;
   if(editId != null){
     ses = state.sessions.find(s=>s.id===editId);
@@ -435,10 +410,7 @@ function applySession(lift, type, top, backoff, dateISO, editId, readiness, devi
   }
   recompute();
   save();
-  const advanced = state.stage>stageBefore
-    ? (state.stage<=3 ? LIFT_JA[LIFTS[state.stage-1]] + "を導入段階に進めました" : "全種目の導入が完了しました")
-    : null;
-  return {ses, advanced};
+  return {ses};
 }
 
 /* ============ UI ============ */
@@ -465,14 +437,7 @@ document.querySelectorAll("nav button").forEach(b=>{
   });
 });
 
-function stageText(){
-  if(state.stage>3) return '全種目導入済み';
-  const l=LIFTS[state.stage-1], cal=Math.min(calibrationCount(l),CALIBRATION_SESSIONS);
-  return '段階 <b>' + state.stage + '/3</b> — ' + LIFT_SHORT[l] + '導入中(較正 ' + cal + '/4・基準内 ' + Math.min(state.compliant,4) + '/4)';
-}
-
 function render(){
-  document.getElementById("stagebadge").innerHTML = stageText();
   if(tab==="today") renderToday();
   else if(tab==="history") renderHistory();
   else renderSettings();
@@ -497,7 +462,6 @@ function renderToday(){
     }
     const badge = p.type==="deload" ? '<span class="badge deload">ディロード</span>'
       : p.type==="technique" ? '<span class="badge maintain">週上限・技術練習</span>'
-      : p.type==="maintain" ? '<span class="badge maintain">維持(未導入)</span>'
       : '<span class="badge active">進行中</span>';
     let boxes = "";
     if(p.top){
@@ -735,11 +699,10 @@ function saveSheet(){
   const bo = {w:d.backoff.w, setReps:reps, rpe:d.backoff.rpe};
   const reasonEl=document.getElementById('reason'), reason=reasonEl?reasonEl.value.trim():"";
   if(document.getElementById('reasonwrap').style.display!=="none" && !reason){ toast("処方から外れた理由を入力してください"); return; }
-  const {ses, advanced} = applySession(d.lift, d.type, top, bo, dateISO, d.editId, {...d.readiness}, reason, d.prescribed);
+  const {ses} = applySession(d.lift, d.type, top, bo, dateISO, d.editId, {...d.readiness}, reason, d.prescribed);
   closeSheet();
   let msg = (d.editId!=null ? "更新しました。" : "保存しました。") + LIFT_SHORT[d.lift] + " e1RM: " + fmt(ses.e1rmBefore) + " → <b>" + fmt(ses.e1rmAfter) + "kg</b>";
   if(ses.flags.length) msg += '<br><span style="color:var(--warn)">⚠ 基準超過を記録: ' + esc(ses.flags[0]) + '</span>';
-  if(advanced) msg += '<br><span style="color:var(--good)">🎉 ' + esc(advanced) + '</span>';
   toast(msg, 4200);
   render();
 }
@@ -915,9 +878,6 @@ function renderSettings(){
       '<input class="numedit" type="number" inputmode="decimal" step="0.5" data-lift="' + l + '" value="' + state.lifts[l].e1rm0 + '"></div>';
   }
   html += '<p class="note">ここは計算の<b>起点(初期値)</b>。記録がある種目の現在値はセッション再生で求まるため、初期値を変えると全履歴が再計算されます。</p></div>';
-
-  html += '<h2 class="sect">段階</h2><div class="card"><div class="t" style="font-size:.9rem">' + stageText().replace(/<[^>]*>/g,"") + '</div>' +
-    '<p class="note">導入はベンチ→スクワット→デッドリフトの順。各種目の最初の4回はRPE較正期間。4回以上の基準内記録に加え、直近2回にRPE9・レップ未達がない場合だけ自動で次へ進みます。</p></div>';
 
   html += '<h2 class="sect">ルール(固定)</h2><div class="card"><p class="note">' +
     '・バックオフ: <b>70–80%1RM、最終セットRPE7–8(RIR2–3)</b>。範囲外入力には警告。<br>' +
